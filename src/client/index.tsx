@@ -15,10 +15,17 @@
  *    组件订阅 chat 快照,把结果文本按节点 key 存表,扫描器给对应的
  *    工具行本体([data-sample="bash"])加按钮。工具行内的终端卡片探测
  *    会跳过(避免同一块出现两个按钮)。
+ *
+ * 前端结构版本备忘(0.1.2-alpha.4 起):
+ * - markdown 代码块结构变为 [bannerWrap[banner[infostring, action]], body],
+ *   banner 外多包一层 sticky 的 bannerWrap;语言标签在 infostring 里;
+ * - chat 快照从 useSession((s) => s.chat) 迁移到会话标准 hook useChat
+ *   (dsh-client-ui-chat 注册),DiffToolButtonWatcher 已适配并保留旧路径;
+ * - inputActions 仍是会话标准 props(conversation 插件提供),评论回传
+ *   路径不受影响。
  */
 import { useEffect } from 'react'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 // 触发 SlotMap 声明合并:shell.overlay 由 layout、header.actions 由 conversation 声明。
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -86,6 +93,20 @@ const BUTTON_CSS = `
 .dsh-cr-foldbtn:hover {
   color: var(--dsw-alias-label-primary);
   border-color: var(--dsw-alias-border-l3);
+}
+/* 按钮行容器:两个按钮装进一个右对齐的独立行。
+ * 新前端代码块结构是 bannerWrap(块级 sticky)包着 banner,直接 append
+ * 会被挤在 banner 之下且靠左;官方复制按钮所在 .action 也是 flex 并排,
+ * 插件按钮塞进去会跟复制按钮争位。做成独立行后:旧 banner(flex)里它是
+ * 靠右的 flex 项,新 bannerWrap(块级)里它整行右对齐,避免争位。 */
+.dsh-cr-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+  padding: 4px 12px 7px;
 }
 `
 
@@ -237,7 +258,17 @@ function ensureButtons(
   fold: { folded: boolean; onToggle: () => void } | null,
 ): void {
   const texts = CR_TEXTS[detectLang()]
-  if (host.querySelector('[data-dsh-cr-btn]') === null) {
+  // 按钮统一装进插件自己的行容器(见 BUTTON_CSS 里 .dsh-cr-row 的注释),
+  // 新旧前端结构下都靠右、不干扰官方布局。
+  let row: HTMLElement | null = host.querySelector('[data-dsh-cr-row]')
+  if (row === null) {
+    const created = document.createElement('div')
+    created.className = 'dsh-cr-row'
+    created.dataset.dshCrRow = ''
+    host.appendChild(created)
+    row = created
+  }
+  if (row.querySelector('[data-dsh-cr-btn]') === null) {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'dsh-cr-openbtn'
@@ -251,9 +282,9 @@ function ensureButtons(
       const text = getText()
       if (text !== null) openReviewTab(text)
     })
-    host.appendChild(btn)
+    row.appendChild(btn)
   }
-  if (fold !== null && host.querySelector('[data-dsh-cr-fold]') === null) {
+  if (fold !== null && row.querySelector('[data-dsh-cr-fold]') === null) {
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'dsh-cr-foldbtn'
@@ -265,7 +296,7 @@ function ensureButtons(
       event.preventDefault()
       fold.onToggle()
     })
-    host.appendChild(btn)
+    row.appendChild(btn)
   }
 }
 
@@ -273,6 +304,11 @@ function ensureButtons(
 function removeButtons(host: HTMLElement): void {
   for (const btn of host.querySelectorAll('[data-dsh-cr-btn], [data-dsh-cr-fold]')) {
     btn.remove()
+  }
+  // 顺带移除空的按钮行容器,避免残留 padding 白边。
+  const row = host.querySelector('[data-dsh-cr-row]')
+  if (row instanceof HTMLElement && row.querySelector('[data-dsh-cr-btn], [data-dsh-cr-fold]') === null) {
+    row.remove()
   }
 }
 
@@ -318,7 +354,20 @@ function probeCodeBlock(el: HTMLElement): Probe | null {
   const banner = el.firstElementChild
   const body = findCodeBlockBody(el)
   if (!(banner instanceof HTMLElement) || body === null) return null
-  const lang = (banner.firstElementChild?.textContent ?? '').trim().toLowerCase()
+  // 语言标签读取适配前端结构变化:
+  // - 新前端(0.1.2-alpha+):bannerWrap > banner > infostring,infostring
+  //   是纯语言文本,取到最内层元素;
+  // - 旧前端(0.1.0-rc.x):banner 直接是第一子节点,语言的文本节点在
+  //   banner 的首个子元素里(也许是 span),最内层取不到时退回浅层读取。
+  // 注意不能直接取 banner.textContent:新结构里它混着复制按钮文案(diffCopy)。
+  let lang = ''
+  const innermost = banner.firstElementChild?.firstElementChild
+  if (innermost instanceof HTMLElement) {
+    lang = innermost.textContent ?? ''
+  } else {
+    lang = banner.firstElementChild?.textContent ?? ''
+  }
+  lang = lang.trim().toLowerCase()
   const text = body.textContent ?? ''
   const candidate = lang === 'diff' || lang === 'patch' || isDiffText(text)
   return { text, candidate, running: false }
@@ -693,20 +742,44 @@ function CodeReviewEnhancer() {
 }
 
 /**
+ * 会话标准 props 的最小形状(conversation.session.header.actions 内容条目
+ * 运行时实际收到的字段;新旧前端都包含,只声明所需部分)。
+ *
+ * 关键差异(0.1.2-alpha.4 前端重构):
+ * - 旧前端(0.1.0-rc.x):chat 快照挂在会话快照的 `chat` 字段,
+ *   用 useSession((s) => s.chat) 读取;
+ * - 新前端:会话快照不再有 chat 字段,聊天快照改由 dsh-client-ui-chat
+ *   通过 uiSession.provide({ hooks: ["chat"] }) 注册成会话标准 hook
+ *   useChat(形状仍是 { order, nodes, locations, timeline, ... },与
+ *   ChatLike 兼容)。useChat 缺失时(如 chat 插件不在组合内)退回旧路径。
+ */
+interface HeaderActionsProps {
+  sessionId: string
+  useSession<T>(selector: (snapshot: { chat?: ChatLike }) => T): T
+  useChat?: <T>(selector: (snapshot: ChatLike) => T) => T
+  inputActions?: { setDraft(text: string): void }
+}
+
+/**
  * 数据层监听(session 作用域,随会话切换自动重订阅):
  * 1. 订阅当前会话 chat 快照,把输出形似 git diff 的 bash 工具结果同步
  *    进文本表,扫描器据此给折叠的工具行加按钮;
  * 2. 注册当前会话的 composer 写入器 —— 审查页回传的评论经
  *    inputActions.setDraft(官方单一写入口)写入对话框。自身渲染 null。
  */
-function DiffToolButtonWatcher({ useSession, sessionId, inputActions }: PropsRuntime<'conversation.session.header.actions'>) {
-  const chat = useSession((state) => state.chat)
+function DiffToolButtonWatcher({ useSession, useChat, sessionId, inputActions }: HeaderActionsProps) {
+  // chat 快照读取:新前端走会话标准 hook useChat;旧前端退回
+  // useSession((s) => s.chat)。选哪条分支由运行时环境决定,同一环境内
+  // 每次渲染恒定走同一分支,不违反 React hook 顺序规则。
+  const chat = useChat !== undefined
+    ? useChat((state) => state)
+    : useSession((state) => state.chat)
   useEffect(() => {
     if (chat !== undefined) syncDiffToolTexts(String(sessionId), chat)
   }, [chat, sessionId])
   useEffect(() => {
     // 只清理自己注册的写入器(多组件实例并存时互不误删)。
-    const writer = (text: string): void => inputActions.setDraft(text)
+    const writer = (text: string): void => inputActions?.setDraft(text)
     composerWriter = writer
     return () => {
       if (composerWriter === writer) composerWriter = null
