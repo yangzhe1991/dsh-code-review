@@ -16,6 +16,13 @@
  *    工具行本体([data-sample="bash"])加按钮。工具行内的终端卡片探测
  *    会跳过(避免同一块出现两个按钮)。
  *
+ * 本地路径查看 chip(0.2.0 起):对话里出现「绝对路径 .diff/.patch 文件」
+ * 时,自动变成可点击的查看按钮 —— 反引号内的路径原地变内联 chip(跟在
+ * code 元素后),纯文本路径在消息下方补一行右对齐 chip;bash 工具结果里
+ * 的路径加在工具行按钮排里。点击后浏览器半向宿主路由
+ * /dsh-code-review/diff?path=… 拉取文件内容(浏览器读不了本地文件,必须
+ * 由宿主代读),再打开现有独立审查页。扫描口径见 diff-path.ts。
+ *
  * 前端结构版本备忘(0.1.2-alpha.4 起):
  * - markdown 代码块结构变为 [bannerWrap[banner[infostring, action]], body],
  *   banner 外多包一层 sticky 的 bannerWrap;语言标签在 infostring 里;
@@ -33,8 +40,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 // 提供;类型为 unknown,运行时做形状校验 —— 不直接依赖该包的类型)。
 import type {} from '@deepseek-ai/cordis'
 import { isDiffText, parseGitDiff } from './diff-parse'
+import { cleanDiffPath, findDiffPaths } from './diff-path'
 import { buildCommentReport, buildStandaloneHtml, CR_TEXTS } from './diff-view'
-import type { Lang, ReviewComment } from './diff-view'
+import type { CrTexts, Lang, ReviewComment } from './diff-view'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -107,6 +115,41 @@ const BUTTON_CSS = `
   flex: none;
   margin-left: auto;
   padding: 4px 12px 7px;
+}
+/* 本地路径查看 chip:反引号内联形态与消息级/工具行形态共用,
+ * 主色描边的小胶囊;内联形态更小更隐身,不抢正文视线。 */
+.dsh-cr-pathchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(320px, 100%);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-business-primary, #3b6fe0);
+  background: var(--dsw-alias-bg-base, #ffffff);
+  border: 1px solid var(--dsw-alias-border-l2, #e5e5e7);
+  border-radius: 8px;
+  padding: 1px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+.dsh-cr-pathchip:hover {
+  border-color: var(--dsw-alias-state-business-primary, #3b6fe0);
+  background: var(--dsw-alias-bg-layer-1, #f7f7f8);
+}
+.dsh-cr-pathchip[data-error='true'] {
+  color: var(--dsw-alias-state-error-primary, #d92d20);
+  border-color: var(--dsw-alias-state-error-primary, #d92d20);
+}
+/* 内联形态:跟在 code 元素后,不改段落行高 */
+.dsh-cr-pathchip[data-inline='true'] {
+  margin: 0 2px 0 4px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 16px;
 }
 `
 
@@ -305,10 +348,215 @@ function removeButtons(host: HTMLElement): void {
   for (const btn of host.querySelectorAll('[data-dsh-cr-btn], [data-dsh-cr-fold]')) {
     btn.remove()
   }
-  // 顺带移除空的按钮行容器,避免残留 padding 白边。
+  // 顺带移除空的按钮行容器,避免残留 padding 白边;
+  // 容器里还挂着路径 chip(见下)时不摘,避免误删。
   const row = host.querySelector('[data-dsh-cr-row]')
-  if (row instanceof HTMLElement && row.querySelector('[data-dsh-cr-btn], [data-dsh-cr-fold]') === null) {
+  if (row instanceof HTMLElement && row.querySelector('[data-dsh-cr-btn], [data-dsh-cr-fold], [data-dsh-cr-pathchip]') === null) {
     row.remove()
+  }
+}
+
+// —— 本地路径查看 chip ——
+
+/** 取路径的文件名部分(chip 显示用,完整路径放 title)。 */
+function basenameOf(path: string): string {
+  const i = path.lastIndexOf('/')
+  return i >= 0 ? path.slice(i + 1) : path
+}
+
+/**
+ * 点击路径 chip:先异步向宿主路由拉取文件内容(本地毫秒级),成功后用与
+ * git diff 按钮完全同款的「window.open(blob URL)」打开独立审查页 —— 该
+ * 路径已在生产验证,不涉及跨窗口导航策略。弹窗被拦(严格设置/激活过期)
+ * 时退回「同步开占位窗 + document.write」:点击仍在用户手势激活期内,
+ * document.write 不走跨窗口 blob 导航,任何浏览器都放行;仍失败则 chip
+ * 置为错误态给出可见反馈。
+ */
+function openPathReviewTab(path: string, chip: HTMLButtonElement): void {
+  void (async () => {
+    let html: string
+    try {
+      const res = await fetch(`/dsh-code-review/diff?path=${encodeURIComponent(path)}`, { cache: 'no-store' })
+      if (!res.ok) throw new Error(`http ${res.status}`)
+      const data = (await res.json()) as { ok?: boolean; text?: string; error?: string }
+      if (data.ok !== true || typeof data.text !== 'string') throw new Error(data.error ?? 'bad-response')
+      // 文件后缀是 .diff,但内容可能是空文件/非 diff 文本:解析验证后再开页。
+      if (parseGitDiff(data.text).length === 0) throw new Error('not-a-diff')
+      html = buildStandaloneHtml(parseGitDiff(data.text), collectThemeVars(), data.text, detectLang())
+    } catch (err) {
+      console.warn('[dsh-code-review] 本地 diff 读取失败:', path, err)
+      markPathChipError(chip)
+      return
+    }
+    // —— 内容就绪,开始开窗 ——
+    const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
+    const win = window.open(url, '_blank')
+    if (win !== null) {
+      reviewWindows.add(win)
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000)
+      return
+    }
+    // 常规弹窗(blob URL)被拦:同步开 about:blank 占位窗再写入内容。
+    const fallback = window.open('', '_blank')
+    if (fallback !== null) {
+      try {
+        fallback.document.open()
+        fallback.document.write(html)
+        fallback.document.close()
+        reviewWindows.add(fallback)
+        return
+      } catch (err) {
+        console.warn('[dsh-code-review] 占位窗写入失败:', path, err)
+        fallback.close()
+      }
+    }
+    markPathChipError(chip)
+  })()
+}
+
+/** 把 chip 置为短暂错误态(读取失败),3 秒后恢复文案与样式。 */
+function markPathChipError(chip: HTMLButtonElement | null): void {
+  if (chip === null || !chip.isConnected) return
+  const texts = CR_TEXTS[detectLang()]
+  const path = chip.dataset.path ?? ''
+  chip.dataset.error = 'true'
+  chip.title = texts.pathReadFailed
+  chip.textContent = texts.pathReadFailed
+  window.setTimeout(() => {
+    if (!chip.isConnected) return
+    delete chip.dataset.error
+    chip.title = texts.viewPathTitle(path)
+    chip.textContent = `${basenameOf(path)} ${texts.viewPath}`
+  }, 3000)
+}
+
+/** 造一个路径查看 chip(内联/消息级共用)。 */
+function createPathChip(path: string, texts: CrTexts, inline: boolean): HTMLButtonElement {
+  const chip = document.createElement('button')
+  chip.type = 'button'
+  chip.className = 'dsh-cr-pathchip'
+  chip.dataset.dshCrPathchip = ''
+  chip.dataset.path = path
+  if (inline) chip.dataset.inline = 'true'
+  chip.textContent = `${basenameOf(path)} ${texts.viewPath}`
+  chip.title = texts.viewPathTitle(path)
+  chip.addEventListener('click', (event) => {
+    // 消息正文整体可能有复制/选择行为,必须阻止事件冒泡。
+    event.stopPropagation()
+    event.preventDefault()
+    openPathReviewTab(path, chip)
+  })
+  return chip
+}
+
+/**
+ * 消息级 matching 结果:反引号内联(code 元素)匹配 + 需要消息级 chip 的
+ * 纯文本路径。同一路径若已有内联 chip,不再进 plain(避免重复)。
+ */
+interface RowPathMatches {
+  /** 内联匹配:code 元素引用 + 路径。 */
+  inline: Array<{ el: HTMLElement; path: string }>
+  /** 纯文本路径(消息下方右对齐 chip 行)。 */
+  plain: string[]
+}
+
+/** 匹配签名(内容变更判断用):内联路径按出现序 + plain 排序。 */
+function rowPathSig(m: RowPathMatches): string {
+  return JSON.stringify([...m.inline.map((i) => i.path), ...[...m.plain].sort()])
+}
+
+/**
+ * 探测一个消息行(assistant / user / steering 等)里的本地 diff 路径。
+ *
+ * 用 TreeWalker 遍历文本节点,跳过思考折叠条([data-variant="think"])、
+ * markdown 代码块(有自己的 diff 按钮机制)与插件自己插入的节点。
+ * 文本节点位于内联 code 元素内且整段就是一个路径时,记为内联匹配(原地
+ * 在 code 元素后面插 chip);其余文本节点里扫描出的路径进 plain。
+ * 注意:只读不写文本节点——对 React 管理的文本节点做拆分会把流式渲染
+ * 搞坏,所以纯文本路径一律走消息级 chip,不做原地改造。
+ */
+function collectRowPathMatches(row: HTMLElement): RowPathMatches {
+  const inline: Array<{ el: HTMLElement; path: string }> = []
+  const plain: string[] = []
+  const inlineSeen = new Set<HTMLElement>()
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = (node as Text).parentElement
+      if (parent === null) return NodeFilter.FILTER_REJECT
+      if (parent.closest('[data-variant="think"], .md-code-block, [data-dsh-cr-pathchip], [data-dsh-cr-pathrow]') !== null) {
+        // REJECT = 连同子树一起跳过。
+        return NodeFilter.FILTER_REJECT
+      }
+      return NodeFilter.FILTER_ACCEPT
+    },
+  })
+  let node = walker.nextNode()
+  while (node !== null) {
+    const parent = (node as Text).parentElement
+    if (parent !== null && parent.tagName === 'CODE' && !inlineSeen.has(parent)) {
+      const path = cleanDiffPath(parent.textContent ?? '')
+      if (path !== null) {
+        inline.push({ el: parent, path })
+        inlineSeen.add(parent)
+        node = walker.nextNode()
+        continue
+      }
+      // code 元素整段不是单一路径(多路径/带多余文字):按普通文本处理。
+    }
+    for (const path of findDiffPaths((node as Text).nodeValue ?? '')) plain.push(path)
+    node = walker.nextNode()
+  }
+  const inlinePaths = new Set(inline.map((i) => i.path))
+  return { inline, plain: [...new Set(plain)].filter((p) => !inlinePaths.has(p)) }
+}
+
+/** 清掉一个消息行上的全部路径 chip(内联 + 消息级行)。 */
+function removeRowPathChips(row: HTMLElement): void {
+  for (const chip of row.querySelectorAll<HTMLElement>('[data-dsh-cr-pathchip]')) chip.remove()
+  for (const container of row.querySelectorAll<HTMLElement>('[data-dsh-cr-pathrow]')) container.remove()
+}
+
+/** 把一个消息行上的路径 chip 重建为当前匹配结果(内容稳定时调用)。 */
+function applyRowPathChips(row: HTMLElement, matches: RowPathMatches, texts: CrTexts): void {
+  removeRowPathChips(row)
+  for (const { el, path } of matches.inline) {
+    if (!el.isConnected) continue
+    el.after(createPathChip(path, texts, true))
+  }
+  if (matches.plain.length > 0) {
+    const container = document.createElement('div')
+    container.className = 'dsh-cr-row dsh-cr-pathrow'
+    container.dataset.dshCrPathrow = ''
+    for (const path of matches.plain) container.appendChild(createPathChip(path, texts, false))
+    row.appendChild(container)
+  }
+}
+
+/**
+ * 工具行/消息行的共享按钮排里的路径 chip 对账(数据层调用):
+ * 按清单增删 chip(清单为空时清掉旧 chip)。工具行的按钮排可能与
+ * diff 按钮共用(同 .dsh-cr-row),只增删自己的 chip,不动其他按钮。
+ */
+function attachPathChips(host: HTMLElement, paths: string[], texts: CrTexts): void {
+  // 先摘掉不在清单里的(内容变化/结果被替换)。
+  for (const chip of host.querySelectorAll<HTMLElement>('[data-dsh-cr-pathchip]')) {
+    if (!paths.includes(chip.dataset.path ?? '')) chip.remove()
+  }
+  if (paths.length === 0) return
+  let container = host.querySelector<HTMLElement>('.dsh-cr-row')
+  if (container === null) {
+    container = document.createElement('div')
+    container.className = 'dsh-cr-row'
+    container.dataset.dshCrRow = ''
+    host.appendChild(container)
+  }
+  const existing = new Set<string>()
+  for (const chip of container.querySelectorAll<HTMLElement>('[data-dsh-cr-pathchip]')) {
+    if (chip.dataset.path !== undefined) existing.add(chip.dataset.path)
+  }
+  for (const path of paths) {
+    if (existing.has(path)) continue
+    container.appendChild(createPathChip(path, texts, false))
   }
 }
 
@@ -442,6 +690,13 @@ function buttonHostFor(el: HTMLElement): HTMLElement | null {
  */
 const pendingTexts = new Map<string, { sessionId: string; text: string }>()
 
+/**
+ * 数据层路径表:node key → { sessionId, 结果文本里的本地 diff 路径 }。
+ * 与 pendingTexts 同生命周期:bash 工具结果里出现 .diff/.patch 路径时,
+ * 给折叠的工具行加路径 chip(结果未挂载到 DOM 也能看到)。
+ */
+const pendingPaths = new Map<string, { sessionId: string; paths: string[] }>()
+
 /** chat 快照的最小形状(与 dsh-web-enhance 同口径,只取所需字段)。 */
 interface ChatLike {
   order: readonly string[]
@@ -479,11 +734,13 @@ function toolResultText(root: unknown): string {
 }
 
 /**
- * 把当前会话 chat 快照里「输出形似 git diff 的 bash 工具结果」同步进
- * 文本表:先清掉本会话旧条目(防巨型文本跨会话累积),再写入新条目。
+ * 把当前会话 chat 快照里「输出形似 git diff 或含本地 diff 路径的 bash
+ * 工具结果」同步进文本表/路径表:先清掉本会话旧条目(防巨型文本跨会话
+ * 累积),再写入新条目。
  */
 function syncDiffToolTexts(sessionId: string, chat: ChatLike): void {
   const found = new Map<string, string>()
+  const foundPaths = new Map<string, string[]>()
   for (const key of chat.order) {
     const node = chat.nodes.get(key)
     if (node === undefined || node.kind !== 'tool-call') continue
@@ -491,13 +748,18 @@ function syncDiffToolTexts(sessionId: string, chat: ChatLike): void {
     if (root === null || !isSettledToolResult(root)) continue
     if (root.call === null || root.call.name !== 'bash') continue
     const text = toolResultText(root)
-    if (!isDiffText(text)) continue
-    found.set(key, text)
+    if (isDiffText(text)) found.set(key, text)
+    const paths = findDiffPaths(text)
+    if (paths.length > 0) foundPaths.set(key, paths)
   }
   for (const [key, entry] of pendingTexts) {
     if (entry.sessionId === sessionId && !found.has(key)) pendingTexts.delete(key)
   }
+  for (const [key, entry] of pendingPaths) {
+    if (entry.sessionId === sessionId && !foundPaths.has(key)) pendingPaths.delete(key)
+  }
   for (const [key, text] of found) pendingTexts.set(key, { sessionId, text })
+  for (const [key, paths] of foundPaths) pendingPaths.set(key, { sessionId, paths })
 }
 
 /** 按 data-chat-anchor-key 找渲染行(遍历比对,避免 key 特殊字符转义问题)。 */
@@ -517,6 +779,15 @@ function attachToolRowButtons(): void {
     if (!(sample instanceof HTMLElement)) continue
     ensureButtons(sample, () => pendingTexts.get(key)?.text ?? entry.text, null)
   }
+  // 路径 chip:结果文本里出现本地 diff 路径的工具行(与 diff 按钮独立,
+  // 输出形似 diff 但没提到路径时不产生 chip)。
+  for (const [key, entry] of pendingPaths) {
+    const row = findRowByKey(key)
+    if (row === null) continue
+    const sample = row.querySelector('[data-sample="bash"]')
+    if (!(sample instanceof HTMLElement)) continue
+    attachPathChips(sample, entry.paths, CR_TEXTS[detectLang()])
+  }
 }
 
 // —— 扫描器 ——
@@ -535,6 +806,14 @@ interface BlockState {
   folded: boolean
 }
 
+/** 一个消息行的路径 chip 状态。 */
+interface PathRowState {
+  /** 上次挂 chip 时的匹配签名(路径集合,顺序无关)。 */
+  sig: string
+  /** 稳定去抖定时器。 */
+  timer: number | null
+}
+
 /**
  * 全文档扫描器:发现候选块、去抖、注入按钮、内容变化时回退。
  *
@@ -545,6 +824,8 @@ interface BlockState {
  */
 class DiffScanner {
   private readonly states = new WeakMap<HTMLElement, BlockState>()
+  /** 消息行路径 chip 的行状态(与 BlockState 并列,策略同款:去抖 + 签名)。 */
+  private readonly pathStates = new WeakMap<HTMLElement, PathRowState>()
   private observer: MutationObserver | null = null
   private scanTimer: number | null = null
   private safetyTimer: number | null = null
@@ -585,11 +866,14 @@ class DiffScanner {
     }, SCAN_DEBOUNCE)
   }
 
-  /** 全量扫描:数据层工具行按钮 + DOM 候选块。 */
+  /** 全量扫描:数据层工具行按钮 + DOM 候选块 + 消息行路径 chip。 */
   private scan(): void {
     attachToolRowButtons()
     for (const el of document.querySelectorAll('.md-code-block, [data-terminal]')) {
       this.inspect(el as HTMLElement)
+    }
+    for (const row of document.querySelectorAll('[data-chat-anchor-key]')) {
+      this.inspectPathRow(row as HTMLElement)
     }
   }
 
@@ -679,6 +963,73 @@ class DiffScanner {
       const texts = CR_TEXTS[detectLang()]
       btn.textContent = st.folded ? texts.expand : texts.collapse
     }
+  }
+
+  /**
+   * 检查一个消息行的本地 diff 路径:
+   * - 工具行(含 data-sample)走数据层,这里跳过;
+   * - 没有路径/不再有路径 → 移除 chip 并清态;
+   * - 签名变更 → 移除旧 chip、排稳定去抖(流式期间 chip 不闪现);
+   * - 签名未变 → 校验已挂 chip 与当前 DOM 是否一致(React 可能重建过
+   *   code 元素),不一致直接重建(内容稳定,不需要再去抖)。
+   */
+  private inspectPathRow(row: HTMLElement): void {
+    if (row.querySelector('[data-sample]') !== null) return
+    // 快速预筛:文本里连 .diff/.patch 都没有就不用走 TreeWalker。
+    if (!/\.(?:diff|patch)/i.test(row.textContent ?? '')) {
+      removeRowPathChips(row)
+      this.pathStates.delete(row)
+      return
+    }
+    const matches = collectRowPathMatches(row)
+    const sig = rowPathSig(matches)
+    if (matches.inline.length === 0 && matches.plain.length === 0) {
+      removeRowPathChips(row)
+      this.pathStates.delete(row)
+      return
+    }
+    const st = this.pathStates.get(row)
+    if (st !== undefined && st.sig === sig) {
+      if (this.pathChipsConsistent(row, matches)) return
+      // 内容未变但 chip 缺失(React 重建过节点):能直接重建的前提是
+      // 没有在途去抖——否则让去抖到点后再挂,避免流式期间频繁闪动。
+      if (st.timer === null) applyRowPathChips(row, matches, CR_TEXTS[detectLang()])
+      return
+    }
+    // 内容在流式变化:立刻摘掉旧 chip(旧路径可能已失效),再去抖后挂新。
+    removeRowPathChips(row)
+    if (st !== undefined && st.timer !== null) clearTimeout(st.timer)
+    const timer = window.setTimeout(() => {
+      const cur = this.pathStates.get(row)
+      if (cur === undefined || cur.timer !== timer) return
+      cur.timer = null
+      // 到点复查:内容又变了(流式还在继续)则放弃本次,等下一轮。
+      const m2 = collectRowPathMatches(row)
+      if (rowPathSig(m2) !== cur.sig) return
+      applyRowPathChips(row, m2, CR_TEXTS[detectLang()])
+    }, STABLE_MS)
+    this.pathStates.set(row, { sig, timer })
+  }
+
+  /** 校验消息行上已挂的 chip 与当前匹配是否一致(数量 + 路径 + 锚点)。 */
+  private pathChipsConsistent(row: HTMLElement, matches: RowPathMatches): boolean {
+    const chips = row.querySelectorAll<HTMLElement>('[data-dsh-cr-pathchip]')
+    if (chips.length !== matches.inline.length + matches.plain.length) return false
+    const inlineOk = new Set(matches.inline.map((m) => m.path))
+    const plainOk = new Set(matches.plain)
+    for (const chip of chips) {
+      const path = chip.dataset.path ?? ''
+      if (chip.dataset.inline === 'true') {
+        // 内联 chip 必须仍紧跟在原 code 元素后面,且 code 文本未被改写。
+        if (!inlineOk.has(path)) return false
+        const sib = chip.previousElementSibling
+        if (!(sib instanceof HTMLElement) || sib.tagName !== 'CODE') return false
+        if ((sib.textContent ?? '') !== path) return false
+      } else if (!plainOk.has(path)) {
+        return false
+      }
+    }
+    return true
   }
 }
 

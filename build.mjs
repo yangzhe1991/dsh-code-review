@@ -66,8 +66,24 @@ await build({
 // —— 手写类型声明 ——
 await mkdir('lib/types/client', { recursive: true })
 await writeFile('lib/types/index.d.ts', [
-  '/** dsh-code-review 插件,node 半:无宿主侧行为。 */',
-  'export declare function apply(): void;',
+  '/** dsh-code-review 插件,node 半:注册本地 diff 文件读取路由。 */',
+  "import type { IncomingMessage, ServerResponse } from 'node:http';",
+  '/** webServer 服务的最小形状。 */',
+  'export interface WebServerLike {',
+  "  register(route: { kind: 'exact'; path: string; handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }): () => void;",
+  '}',
+  '/** 插件 apply 收到的宿主上下文最小形状。 */',
+  'export interface CodeReviewCtx {',
+  '  inject(deps: readonly string[], callback: (ctx: CodeReviewCtx & { webServer: WebServerLike }) => unknown): unknown;',
+  '  effect(fn: () => void | (() => void), name?: string): unknown;',
+  '}',
+  'export declare const DIFF_ROUTE_PATH: string;',
+  'export declare const MAX_DIFF_BYTES: number;',
+  "export type DiffLoadError = 'invalid-path' | 'not-found' | 'not-file' | 'too-large' | 'read-error';",
+  "export type DiffLoadResult = { ok: true; text: string } | { ok: false; error: DiffLoadError; status: number };",
+  'export declare function resolveDiffPath(raw: string): string | null;',
+  'export declare function loadDiffText(absPath: string): Promise<DiffLoadResult>;',
+  'export declare function apply(ctx: CodeReviewCtx): void;',
   '',
 ].join('\n'))
 await writeFile('lib/types/client/index.d.ts', [

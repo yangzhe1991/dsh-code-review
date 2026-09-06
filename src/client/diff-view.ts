@@ -269,6 +269,13 @@ export interface CrTexts {
   collapse: string
   expandTitle: string
   collapseTitle: string
+  // —— 本地路径查看 chip ——
+  /** 路径 chip 的动作文案(与文件名拼接,如「xxx.diff 查看」)。 */
+  viewPath: string
+  /** 路径 chip 的提示文案(含完整路径)。 */
+  viewPathTitle: (path: string) => string
+  /** 路径读取失败时的 chip 文案(短暂错误态)。 */
+  pathReadFailed: string
   // —— 评论报告(提交到 DSH 对话框)——
   reportLgtmHeader: (count: number) => string
   reportCommentHeader: (count: number) => string
@@ -301,6 +308,9 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     collapse: '收起',
     expandTitle: '展开原始 diff 文本',
     collapseTitle: '收起原始 diff 文本',
+    viewPath: '查看',
+    viewPathTitle: (path) => `在独立标签页查看本地 diff 文件:${path}`,
+    pathReadFailed: '读取失败',
     reportLgtmHeader: (count) => `Looks good to me ✓ — Code Review 共 ${count} 条评论:`,
     reportCommentHeader: (count) => `Code Review 意见,共 ${count} 条:`,
     reportLgtmBare: 'Looks good to me ✓',
@@ -328,6 +338,9 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     collapse: 'Collapse',
     expandTitle: 'Show raw diff text',
     collapseTitle: 'Hide raw diff text',
+    viewPath: 'View',
+    viewPathTitle: (path) => `Open the local diff file in a separate tab: ${path}`,
+    pathReadFailed: 'Failed to read',
     reportLgtmHeader: (count) => `Looks good to me ✓ — Code Review with ${count} comment${count === 1 ? '' : 's'}:`,
     reportCommentHeader: (count) => `Code Review comments (${count}):`,
     reportLgtmBare: 'Looks good to me ✓',
