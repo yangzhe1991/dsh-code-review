@@ -12,9 +12,9 @@ const dir = mkdtempSync(join(tmpdir(), 'dsh-cr-test-'))
 const entry = join(dir, 'entry.mjs')
 writeFileSync(entry, `
 import { parseGitDiff, isDiffText, countStats, displayPath } from ${JSON.stringify(join(process.cwd(), 'src/client/diff-parse.ts'))}
-import { buildStandaloneHtml, buildCommentReport } from ${JSON.stringify(join(process.cwd(), 'src/client/diff-view.ts'))}
+import { buildStandaloneHtml, buildCommentReport, buildReviewPrompt, CR_TEXTS } from ${JSON.stringify(join(process.cwd(), 'src/client/diff-view.ts'))}
 import { tokenizeLine, diffMidRange, langFor } from ${JSON.stringify(join(process.cwd(), 'src/client/diff-highlight.ts'))}
-globalThis.__test = { parseGitDiff, isDiffText, countStats, displayPath, buildStandaloneHtml, buildCommentReport, tokenizeLine, diffMidRange, langFor }
+globalThis.__test = { parseGitDiff, isDiffText, countStats, displayPath, buildStandaloneHtml, buildCommentReport, buildReviewPrompt, CR_TEXTS, tokenizeLine, diffMidRange, langFor }
 `)
 await build({
   entryPoints: [entry],
@@ -25,7 +25,7 @@ await build({
   logLevel: 'silent',
 })
 await import('file://' + join(dir, 'out.mjs'))
-const { parseGitDiff, isDiffText, countStats, displayPath, buildStandaloneHtml, buildCommentReport, tokenizeLine, diffMidRange, langFor } = globalThis.__test
+const { parseGitDiff, isDiffText, countStats, displayPath, buildStandaloneHtml, buildCommentReport, buildReviewPrompt, CR_TEXTS, tokenizeLine, diffMidRange, langFor } = globalThis.__test
 
 let failed = 0
 function check(name, actual, expected) {
@@ -361,6 +361,46 @@ check('isDiffText:普通文本不算', isDiffText('const a = 1\nconst b = 2\n'),
   check('report:纯评论 0 条保持空头', buildCommentReport([], 'comment', 'zh'), 'Code Review 意见,共 0 条:\n')
   check('report:LGTM 带评论仍有计数', buildCommentReport([{ path: 'a', lineNo: 1, text: 'x' }], 'lgtm', 'zh').split('\n')[0],
     'Looks good to me ✓ — Code Review 共 1 条评论:')
+}
+
+// 21. 一键 AI 审查:buildReviewPrompt(文件引用/内联降级/双语)
+{
+  // 文件引用形态(zh):包含路径、强调干净上下文、禁止 fork、要求讨论到达成一致。
+  const zh = buildReviewPrompt({ kind: 'file', path: '/tmp/dsh-code-review/review-123-abc.diff' }, 'zh')
+  checkTrue('prompt:zh 文件引用含路径', zh.includes('/tmp/dsh-code-review/review-123-abc.diff'))
+  checkTrue('prompt:zh 强调干净上下文', zh.includes('clean context'))
+  checkTrue('prompt:zh 禁止 fork', zh.includes('subagent_fork / fork'))
+  checkTrue('prompt:zh 要求 send_message 讨论', zh.includes('send_message'))
+  checkTrue('prompt:zh 要求达成一致', zh.includes('达成一致'))
+  checkTrue('prompt:zh 要求 P0/P1/P2', zh.includes('P0/P1/P2'))
+  checkTrue('prompt:zh 不内联 diff 正文', !zh.includes('```diff'))
+  // 内联形态(zh):diff 原文裹进 ```diff 围栏。
+  const zhInline = buildReviewPrompt({ kind: 'inline', text: '+hello' }, 'zh')
+  checkTrue('prompt:zh 内联含围栏', zhInline.includes('```diff\n+hello\n```'))
+  // 英文镜像:关键要素齐全。
+  const en = buildReviewPrompt({ kind: 'file', path: '/tmp/x.diff' }, 'en')
+  checkTrue('prompt:en 含路径', en.includes('/tmp/x.diff'))
+  checkTrue('prompt:en spawn_teammate fresh', en.includes('spawn_teammate') && en.includes('"fresh"'))
+  checkTrue('prompt:en 禁止 fork', en.includes('subagent_fork / fork'))
+  checkTrue('prompt:en send_message 讨论', en.includes('send_message'))
+  // 双语文案键齐全(浏览器按钮/独立页脚本都要用)。
+  for (const lang of ['zh', 'en']) {
+    const t = CR_TEXTS[lang]
+    for (const key of ['aiReview', 'aiReviewTitle', 'aiSent', 'aiDrafted', 'aiFailed', 'aiFailedTitle']) {
+      checkTrue(`CR_TEXTS:${lang}.${key} 非空字符串`, typeof t[key] === 'string' && t[key].length > 0)
+    }
+  }
+  // 独立页 HTML:AI 按钮与回执脚本存在;0.3.0 修复的 T0 全局定义在 copy-raw 之前。
+  const page = buildStandaloneHtml(parseGitDiff(multi), {}, multi, 'zh')
+  checkTrue('standalone:AI 按钮存在', page.includes('id="ai-review"'))
+  checkTrue('standalone:AI 回执监听存在', page.includes("dsh-code-review-ai-ack"))
+  checkTrue('standalone:diff 全局挂载一次', (page.match(/__dshCrRaw/g) ?? []).length === 3)
+  checkTrue('standalone:T0 定义先于 copy-raw 使用', page.indexOf('var T0 =') < page.indexOf("getElementById('copy-raw')"))
+  checkTrue('standalone:aiReview 词典注入', page.includes('"aiReview"'))
+  // 共识修复 P2 #2/#4:草稿文案注入独立页、ack 感知 drafted、10s 超时兜底存在。
+  checkTrue('standalone:aiDrafted 词典注入', page.includes('"aiDrafted"'))
+  checkTrue('standalone:ack 感知 drafted', page.includes('data.drafted === true'))
+  checkTrue('standalone:10s 超时兜底存在', page.includes('}, 10000)'))
 }
 
 console.log(failed === 0 ? '\n全部通过 ✓' : `\n${failed} 个用例失败 ✗`)

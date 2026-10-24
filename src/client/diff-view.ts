@@ -269,6 +269,19 @@ export interface CrTexts {
   collapse: string
   expandTitle: string
   collapseTitle: string
+  // —— AI 审查(sub agent 独立审查)——
+  /** AI 审查按钮文案。 */
+  aiReview: string
+  /** AI 审查按钮的悬浮提示(说明会创建干净上下文的 sub agent)。 */
+  aiReviewTitle: string
+  /** 指令已写入对话框并发送后的短暂反馈文案。 */
+  aiSent: string
+  /** 指令只写入了草稿(旧宿主无 submit,需手动回车)的反馈文案。 */
+  aiDrafted: string
+  /** 发起失败(暂存路由不可用且 diff 太大无法内联)的短暂错误文案。 */
+  aiFailed: string
+  /** 发起失败的悬浮提示(提示重启 dsh web)。 */
+  aiFailedTitle: string
   // —— 本地路径查看 chip ——
   /** 路径 chip 的动作文案(与文件名拼接,如「xxx.diff 查看」)。 */
   viewPath: string
@@ -308,6 +321,12 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     collapse: '收起',
     expandTitle: '展开原始 diff 文本',
     collapseTitle: '收起原始 diff 文本',
+    aiReview: '🤖 AI 审查',
+    aiReviewTitle: '一键创建干净上下文的 sub agent 独立审查这段变更,并与它讨论到达成一致(指令会自动发送到当前会话)',
+    aiSent: '已发起 ✓',
+    aiDrafted: '已填入草稿',
+    aiFailed: '发起失败',
+    aiFailedTitle: 'diff 暂存路由不可用且内容过大无法内联,请重启 dsh web 后重试',
     viewPath: '查看',
     viewPathTitle: (path) => `在独立标签页查看本地 diff 文件:${path}`,
     pathReadFailed: '读取失败',
@@ -338,6 +357,12 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     collapse: 'Collapse',
     expandTitle: 'Show raw diff text',
     collapseTitle: 'Hide raw diff text',
+    aiReview: '🤖 AI Review',
+    aiReviewTitle: 'One-click spawn a clean-context subagent to independently review this change and discuss until consensus (the instruction is sent to the current session automatically)',
+    aiSent: 'Sent ✓',
+    aiDrafted: 'Draft filled',
+    aiFailed: 'Failed',
+    aiFailedTitle: 'The diff staging route is unavailable and the content is too large to inline; restart dsh web and retry',
     viewPath: 'View',
     viewPathTitle: (path) => `Open the local diff file in a separate tab: ${path}`,
     pathReadFailed: 'Failed to read',
@@ -387,6 +412,10 @@ function stringTexts(texts: CrTexts): Record<string, string> {
     noNewlineTitle: texts.noNewlineTitle,
     openerClosed: texts.openerClosed,
     noSession: texts.noSession,
+    aiReview: texts.aiReview,
+    aiSent: texts.aiSent,
+    aiDrafted: texts.aiDrafted,
+    aiFailed: texts.aiFailed,
   }
 }
 
@@ -396,6 +425,61 @@ export interface ReviewComment {
   lineNo: number
   side?: string
   text: string
+}
+
+// —— AI 审查指令(sub agent 独立审查)——
+
+/** buildReviewPrompt 的 diff 来源。 */
+export type ReviewDiffRef =
+  /** 宿主暂存文件(常规路径:POST 路由成功,prompt 短小)。 */
+  | { kind: 'file'; path: string }
+  /** 内联文本(降级路径:宿主半是旧版未重启时,仅小 diff)。 */
+  | { kind: 'inline'; text: string }
+
+/**
+ * 组装「一键 AI 审查」写入对话框的指令文本(纯函数,单测覆盖)。
+ *
+ * 设计要点:
+ * - 指令驱动主 agent 委派,而不是插件直接创建 sub agent —— 浏览器端
+ *   没有创建 sub agent 的官方通道,主 agent 才持有 spawn/subagent 工具;
+ * - 强调「干净上下文」:优先 spawn_teammate(context: "fresh"),否则
+ *   subagent 工具;明确禁止 fork / subagent_fork(会继承主对话上下文,
+ *   违背独立审查的初衷)。工具名写宽泛(两套工具体系都覆盖),主 agent
+ *   自行选择可用者;
+ * - 审查任务要求可验证(读源码/跑测试)、输出结构化(文件:行号 +
+ *   P0/P1/P2 + 理由),与人类 Code Review 的产出同构;
+ * - 要求主 agent 拿到结果后用 send_message 与 sub agent 往返讨论,
+ *   直到每条结论达成一致 —— 这是本功能的核心(沟通对话,达成一致),
+ *   不允许主 agent 只转述一遍结果了事;
+ * - 最终汇总留给用户决策(确认修改后再动手),审查不自动触发改码。
+ */
+export function buildReviewPrompt(ref: ReviewDiffRef, lang: Lang = 'zh'): string {
+  if (lang === 'zh') {
+    const body = ref.kind === 'file'
+      ? `变更的 git diff 已保存在本地文件:${ref.path}(绝对路径,可直接读取)。`
+      : `变更的 git diff 如下(已内联,请原样转交给 sub agent):\n\n\`\`\`diff\n${ref.text}\n\`\`\``
+    return `【AI 代码审查】请创建一个全新上下文(clean context)的 sub agent,以独立审查员身份审查这次代码变更 —— 不要你自己直接审查,也不要用继承上下文的方式。
+
+${body}
+
+执行步骤:
+1. 创建 sub agent:优先用 spawn_teammate 且 context 传 "fresh";没有该工具就用 subagent 工具;禁止使用 subagent_fork / fork(会继承当前对话上下文,不干净)。如果两者都不可用,明确告诉我你缺少委派能力,再自行以干净视角按下面的标准审查。
+2. 给 sub agent 的任务(完整转达):你是独立代码审查员,审查这份 git diff —— 重点检查正确性、边界条件、并发与安全、错误处理、与代码库既有模式/风格的一致性;可以读取工作区相关源码、必要时运行构建或测试验证怀疑点;输出问题清单,每条包含「文件:行号、严重级别(P0/P1/P2)、问题描述与理由」,确认没有问题就明确输出 LGTM。
+3. 拿到审查结果后,对有分歧或需要澄清的条目,用 send_message 与 sub agent 往返讨论(它误解的让它重新核实,确实存在的问题你要承认),直到双方对每一条结论都达成一致。
+4. 最后给我汇总:双方确认的问题清单(按 P0/P1/P2 排序)、讨论后排除的怀疑点、最终结论(LGTM 或需修改)。确认需要修改的,等我确认后再动手。`
+  }
+  const body = ref.kind === 'file'
+    ? `The git diff of the change is saved at: ${ref.path} (absolute path, readable directly).`
+    : `The git diff of the change is below (inlined; hand it to the subagent as-is):\n\n\`\`\`diff\n${ref.text}\n\`\`\``
+  return `[AI code review] Spawn a clean-context subagent to independently review this change as a separate reviewer — do not review it yourself, and do not use a context-inheriting method.
+
+${body}
+
+Steps:
+1. Spawn the subagent: prefer spawn_teammate with context "fresh"; if that tool is unavailable use the subagent tool; never subagent_fork / fork (they inherit this conversation's context). If neither is available, tell me you lack delegation capability, then review it yourself with fresh eyes against the criteria below.
+2. The subagent's task (relay in full): you are an independent code reviewer examining this git diff — focus on correctness, edge cases, concurrency and safety, error handling, and consistency with the codebase's existing patterns and style; you may read related sources in the workspace and run builds or tests to verify suspicions; output a findings list where each item has "file:line, severity (P0/P1/P2), description and reasoning", or an explicit LGTM if nothing is wrong.
+3. After receiving the findings, use send_message to go back and forth with the subagent on every disputed or unclear item (have it re-verify what it misread; acknowledge what is genuinely wrong) until you both agree on every single conclusion.
+4. Finally summarize for me: the jointly confirmed findings (ordered P0/P1/P2), suspicions ruled out during the discussion, and the final verdict (LGTM or needs changes). Wait for my confirmation before fixing anything.`
 }
 
 /**
@@ -526,7 +610,8 @@ export function buildStandaloneHtml(
     .join(' ')
   // 原始文本要内嵌进 <script> 的 JSON 字符串:JSON.stringify 不转义 `<`,
   // diff 内容里一旦出现 `</script>` 会提前终止标签(经典解析陷阱),
-  // 统一把 `<` 写成 \u003c(JSON 语义等价,解析安全)。
+  // 统一把 `<` 写成 \u003c(JSON 语义等价,解析安全)。挂到全局变量:
+  // 复制原始 diff 与 AI 审查两个脚本共用,避免同一份大文本内嵌两遍。
   const rawJson = JSON.stringify(rawText).replace(/</g, '\\u003c')
   const nav = files
     .map((file, index) => `<a class="navitem" href="#file-${index}">${escapeHtml(displayPath(file.newPath) || displayPath(file.oldPath))}</a>`)
@@ -562,6 +647,7 @@ ${STANDALONE_CSS}
 <header class="topbar">
   <span class="stats">${statsText}</span>
   <span class="topbar-actions">
+    <button class="btn" id="ai-review" type="button">${texts.aiReview}</button>
     <button class="btn" id="submit-comments" type="button">${texts.submitComments}</button>
     <button class="btn" id="copy-raw" type="button">${texts.copyRaw}</button>
   </span>
@@ -579,16 +665,76 @@ ${STANDALONE_CSS}
   </details>
 </div>
 <script>
+/* 全局文本表 + 原始 diff 全局挂载:复制与 AI 审查两个脚本共用,
+ * 只内嵌一份。(0.2.2 及之前 T 定义在下方 IIFE 里,copy-raw 回调
+ * 引用它会抛 ReferenceError —— 复制成功后按钮文案不变化,本版修复。) */
+var T0 = ${JSON.stringify(stringTexts(texts))}
+window.__dshCrRaw = ${rawJson}
 document.getElementById('copy-raw').addEventListener('click', function (event) {
-  var raw = ${rawJson}
+  var raw = window.__dshCrRaw
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(raw).then(function () {
       var btn = event.currentTarget
-      btn.textContent = T.copied
-      setTimeout(function () { btn.textContent = T.copyRaw }, 1200)
+      btn.textContent = T0.copied
+      setTimeout(function () { btn.textContent = T0.copyRaw }, 1200)
     })
   }
 })
+</script>
+<script>
+/* AI 审查:把 diff 原文 postMessage 回 DSH 页面,由后者暂存文件、
+ * 组装指令并写入对话框发送(独立页是 blob 源,没有宿主路由与
+ * composer 的访问权)。回执确认后再恢复按钮。
+ * 兜底:DSH 页可能已被硬刷新(它的 reviewWindows 清空后会把本窗的
+ * 消息当陌生来源忽略 → 永无回执),点击 10 秒无回执即恢复按钮并
+ * 提示失败;此后迟到的回执幂等无害(按钮已恢复,文案再置一次而已)。 */
+(function () {
+  var btn = document.getElementById('ai-review')
+  var pendingTimer = null
+  function clearPending() {
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer)
+      pendingTimer = null
+    }
+  }
+  btn.addEventListener('click', function () {
+    var target = window.opener
+    if (!target) {
+      alert(T0.openerClosed)
+      return
+    }
+    btn.disabled = true
+    clearPending()
+    pendingTimer = setTimeout(function () {
+      pendingTimer = null
+      if (!btn.disabled) return
+      btn.disabled = false
+      btn.textContent = T0.aiFailed
+      setTimeout(function () {
+        if (!btn.disabled) btn.textContent = T0.aiReview
+      }, 3000)
+    }, 10000)
+    target.postMessage({ type: 'dsh-code-review-ai', text: window.__dshCrRaw }, '*')
+  })
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.opener) return
+    var data = event.data
+    if (!data || data.type !== 'dsh-code-review-ai-ack') return
+    clearPending()
+    if (data.ok === true) {
+      /* drafted=true:DSH 页是旧宿主(无 submit),指令只进了草稿,
+       * 需要用户回 DSH 手动回车发送 —— 文案如实区分。 */
+      btn.textContent = data.drafted === true ? T0.aiDrafted : T0.aiSent
+      setTimeout(function () {
+        btn.textContent = T0.aiReview
+        btn.disabled = false
+      }, 2000)
+    } else {
+      btn.disabled = false
+      alert(T0.aiFailed)
+    }
+  })
+})()
 </script>
 <script>
 /* 行内评论:点击行号格提评论,攒齐后提交回 DSH 对话框(postMessage)。 */

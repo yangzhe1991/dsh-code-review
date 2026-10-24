@@ -6,7 +6,7 @@
  * 页渲染完整双列 Code Review 视图(见 diff-view.ts)。弹窗必须由用户
  * 手势触发,所以标签页只能做成按钮形态。
  *
- * 两个按钮注入来源(互补,覆盖 diff 出现的两个面):
+ * 三个按钮注入来源(互补,覆盖 diff 出现的两个面):
  * 1. DOM 探测:markdown 代码块(.md-code-block,```diff/```patch 或内容
  *    形似 diff)与详情面板里的终端卡片([data-terminal])。流式期间内容
  *    持续变化,去抖稳定后才加按钮;内容不再形似 diff 时移除按钮。
@@ -15,6 +15,8 @@
  *    组件订阅 chat 快照,把结果文本按节点 key 存表,扫描器给对应的
  *    工具行本体([data-sample="bash"])加按钮。工具行内的终端卡片探测
  *    会跳过(避免同一块出现两个按钮)。
+ * 3. 独立审查页:「AI 审查」按钮经 postMessage 把 diff 原文回传到本页
+ *    (blob 页没有宿主路由与 composer 的访问权),走同一个发起函数。
  *
  * 本地路径查看 chip(0.2.0 起):对话里出现「绝对路径 .diff/.patch 文件」
  * 时,自动变成可点击的查看按钮 —— 反引号内的路径原地变内联 chip(跟在
@@ -23,13 +25,21 @@
  * /dsh-code-review/diff?path=… 拉取文件内容(浏览器读不了本地文件,必须
  * 由宿主代读),再打开现有独立审查页。扫描口径见 diff-path.ts。
  *
+ * 一键 AI 审查(0.3.0 起):所有带「新标签页打开」按钮的地方(代码块/
+ * 终端卡片/bash 工具行/独立审查页)再加一个「AI 审查」按钮 —— 点击后
+ * 把 diff 暂存到宿主临时文件(POST /dsh-code-review/ai-review),组装
+ * 「创建干净上下文 sub agent 独立审查,并用 send_message 讨论到达成
+ * 一致」的指令写入当前会话 composer 并自动发送。指令驱动主 agent 委派
+ * 而非插件直接创建 sub agent:浏览器端没有创建 sub agent 的官方通道,
+ * spawn_teammate / subagent 工具在主 agent 手里(见 startAiReview)。
+ *
  * 前端结构版本备忘(0.1.2-alpha.4 起):
  * - markdown 代码块结构变为 [bannerWrap[banner[infostring, action]], body],
  *   banner 外多包一层 sticky 的 bannerWrap;语言标签在 infostring 里;
  * - chat 快照从 useSession((s) => s.chat) 迁移到会话标准 hook useChat
  *   (dsh-client-ui-chat 注册),DiffToolButtonWatcher 已适配并保留旧路径;
  * - inputActions 仍是会话标准 props(conversation 插件提供),评论回传
- *   路径不受影响。
+ *   路径不受影响;0.3.0 起额外探测可选的 submit action(自动发送)。
  */
 import { useEffect } from 'react'
 // 官方模式:ClientContext 就是 cordis 的 Context(服务经声明合并挂在上面)。
@@ -45,7 +55,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/cordis'
 import { isDiffText, parseGitDiff } from './diff-parse'
 import { cleanDiffPath, findDiffPaths } from './diff-path'
-import { buildCommentReport, buildStandaloneHtml, CR_TEXTS } from './diff-view'
+import { buildCommentReport, buildStandaloneHtml, buildReviewPrompt, CR_TEXTS } from './diff-view'
 import type { CrTexts, Lang, ReviewComment } from './diff-view'
 
 declare module '@deepseek-ai/cordis' {
@@ -105,6 +115,30 @@ const BUTTON_CSS = `
 .dsh-cr-foldbtn:hover {
   color: var(--dsw-alias-label-primary);
   border-color: var(--dsw-alias-border-l3);
+}
+/* AI 审查按钮:品牌蓝描边空心,与主按钮(实心)区分层级、比次按钮醒目 */
+.dsh-cr-aibtn {
+  flex: none;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-business-primary, #3b6fe0);
+  background: transparent;
+  border: 1px solid var(--dsw-alias-state-business-primary, #3b6fe0);
+  border-radius: 8px;
+  padding: 1px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dsh-cr-aibtn:hover {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b6fe0) 10%, transparent);
+}
+.dsh-cr-aibtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.dsh-cr-aibtn[data-error='true'] {
+  color: var(--dsw-alias-state-error-primary, #d92d20);
+  border-color: var(--dsw-alias-state-error-primary, #d92d20);
 }
 /* 按钮行容器:两个按钮装进一个右对齐的独立行。
  * 新前端代码块结构是 bannerWrap(块级 sticky)包着 banner,直接 append
@@ -248,8 +282,121 @@ function openReviewTab(text: string): void {
 /** 本插件打开的审查子窗口(消息来源校验用)。 */
 const reviewWindows = new Set<Window | null>()
 
-/** 当前会话的 composer 写入器(header.actions 组件挂载时注册)。 */
-let composerWriter: ((text: string) => void) | null = null
+/**
+ * 当前会话的 composer 写入器(header.actions 组件挂载时注册)。
+ *
+ * 0.3.0 起 ai 按钮除了 setDraft 还要 submit(一键 AI 审查:指令写入
+ * 草稿后自动发送,不需要用户再按一次回车)。官方 inputActions 的
+ * submit 在 0.1.x 上可能不存在,这里做成可选,运行时探测。
+ */
+interface ComposerApi {
+  setDraft(text: string): void
+  submit?(): void
+}
+
+let composerApi: ComposerApi | null = null
+
+// —— AI 审查(一键创建干净上下文的 sub agent 独立审查)——
+
+/** AI 审查暂存路由(与 node 半 AI_REVIEW_ROUTE_PATH 对应)。 */
+const AI_REVIEW_ROUTE = '/dsh-code-review/ai-review'
+/**
+ * 内联降级上限(字符数):宿主半路由不可用(典型:插件升级后 dsh web
+ * 还没重启)且 diff 不超过该大小时,把 diff 直接内联进指令文本发送;
+ * 超过则放弃并给按钮错误态(内联大 diff 会污染主对话上下文,得不偿失)。
+ */
+const AI_INLINE_LIMIT = 12000
+/** AI 审查发起中的按钮集合(防双击重复发送,单飞不排队)。 */
+const aiInFlight = new Set<HTMLElement>()
+
+/**
+ * startAiReview 的结果(三态,反馈文案与独立页回执据此区分):
+ * - sent:指令已写入 composer 且自动发送(宿主有 submit action);
+ * - drafted:只写入了草稿(旧宿主没有 submit,用户需手动回车);
+ * - failed:发起失败(无会话/暂存降级不可用/composer 抛错)。
+ */
+type AiOutcome = 'sent' | 'drafted' | 'failed'
+
+/**
+ * 一键 AI 审查:把 diff 暂存到宿主临时文件 → 组装「创建干净上下文
+ * sub agent 审查并讨论到达成一致」的指令 → 写入当前会话 composer 并
+ * 自动发送。返回三态结果(独立页消息通道据此回执 drafted 标记)。
+ *
+ * 指令经 composer 走用户消息通道 —— 浏览器端没有创建 sub agent 的
+ * 官方 API,主 agent 才持有 spawn_teammate / subagent 工具,所以由
+ * 指令驱动它委派(见 diff-view.ts buildReviewPrompt 的设计注释)。
+ *
+ * composerApi 在进入函数时捕获引用:await fetch 期间用户可能切换
+ * 会话,模块级变量会被新会话的 watcher 重写;捕获保证指令落在
+ * 「点击时所看的会话」,与点击意图一致(竞态由共识审查 P2 #3 确认)。
+ * @param diffText 待审查的 diff 原文(调用方已保证形似 diff)。
+ * @param btn 触发的按钮(成功/失败给短暂可视反馈;独立页通道传 null)。
+ */
+async function startAiReview(diffText: string, btn: HTMLElement | null): Promise<AiOutcome> {
+  const api = composerApi
+  if (btn !== null && aiInFlight.has(btn)) return 'failed'
+  if (api === null) {
+    console.warn('[dsh-code-review] AI 审查不可用:当前没有打开中的会话(composer 未注册)')
+    return 'failed'
+  }
+  if (btn !== null) {
+    aiInFlight.add(btn)
+    btn.setAttribute('disabled', 'true')
+  }
+  const texts = CR_TEXTS[detectLang()]
+  const finish = (outcome: AiOutcome): AiOutcome => {
+    if (btn === null || !btn.isConnected) {
+      if (btn !== null) aiInFlight.delete(btn)
+      return outcome
+    }
+    aiInFlight.delete(btn)
+    btn.removeAttribute('disabled')
+    if (outcome === 'sent' || outcome === 'drafted') {
+      // 旧宿主只填了草稿,反馈文案必须如实区分(共识审查 P2 #2)。
+      btn.textContent = outcome === 'sent' ? texts.aiSent : texts.aiDrafted
+      window.setTimeout(() => {
+        if (btn.isConnected) btn.textContent = texts.aiReview
+      }, 2000)
+    } else {
+      btn.dataset.error = 'true'
+      btn.textContent = texts.aiFailed
+      btn.title = texts.aiFailedTitle
+      window.setTimeout(() => {
+        if (!btn.isConnected) return
+        delete btn.dataset.error
+        btn.textContent = texts.aiReview
+        btn.title = texts.aiReviewTitle
+      }, 3500)
+    }
+    return outcome
+  }
+  try {
+    let ref: { kind: 'file'; path: string } | { kind: 'inline'; text: string }
+    try {
+      const res = await fetch(AI_REVIEW_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: diffText }),
+      })
+      if (!res.ok) throw new Error(`http ${res.status}`)
+      const data = (await res.json()) as { ok?: boolean; path?: string; error?: string }
+      if (data.ok !== true || typeof data.path !== 'string') throw new Error(data.error ?? 'bad-response')
+      ref = { kind: 'file', path: data.path }
+    } catch (err) {
+      // 暂存失败(宿主半是旧版/dsh web 未重启/网络断):小 diff 内联降级,
+      // 大 diff 放弃 —— 宁可失败也不把几百 KB 的 diff 灌进用户消息。
+      console.warn('[dsh-code-review] AI 审查 diff 暂存失败,尝试内联降级:', err)
+      if (diffText.length > AI_INLINE_LIMIT) return finish('failed')
+      ref = { kind: 'inline', text: diffText }
+    }
+    api.setDraft(buildReviewPrompt(ref, detectLang()))
+    api.submit?.()
+    return finish(api.submit !== undefined ? 'sent' : 'drafted')
+  } catch (err) {
+    console.warn('[dsh-code-review] AI 审查发起失败:', err)
+    return finish('failed')
+  }
+}
 
 /** 校验回传评论的形状,过滤非法条目(跨窗口数据不可信)。 */
 function sanitizeComments(raw: unknown): ReviewComment[] {
@@ -266,23 +413,45 @@ function sanitizeComments(raw: unknown): ReviewComment[] {
 }
 
 /**
- * 处理审查页回传的评论:组装「文件名:行号 — 评论」报告文本,写入
- * 当前会话的 composer,并向子窗口回执。消息来源校验:必须是本插件
- * 打开的窗口(与 origin 相比更可靠,blob 子窗口的 origin 语义有差异)。
+ * 处理审查页回传的消息,两种类型:
+ * - comments:组装「文件名:行号 — 评论」报告文本,写入当前会话的
+ *   composer,并向子窗口回执;
+ * - ai:独立页「AI 审查」按钮的 diff 原文,走 startAiReview 全流程
+ *   (暂存 → 指令 → 写入并发送),结果回执给子窗口展示。
+ * 消息来源校验:必须是本插件打开的窗口(与 origin 相比更可靠,blob
+ * 子窗口的 origin 语义有差异)。
  */
 function handleReviewMessage(event: MessageEvent): void {
   const data = event.data
   if (typeof data !== 'object' || data === null) return
-  if (data.type !== 'dsh-code-review-comments') return
+  if (data.type !== 'dsh-code-review-comments' && data.type !== 'dsh-code-review-ai') return
   if (!reviewWindows.has(event.source as Window | null)) return
+  const source = event.source as Window
+  if (data.type === 'dsh-code-review-ai') {
+    // 独立页回传的 diff 原文:形状校验通过才发起,结果回执。ack 带
+    // drafted 标记:旧宿主(无 submit)只填了草稿,独立页据此显示
+    // 「已填入草稿」而不是「已发起」(共识审查 P2 #2 的独立页半边)。
+    const text = typeof data.text === 'string' ? data.text : ''
+    if (text === '' || !isDiffText(text)) {
+      source.postMessage({ type: 'dsh-code-review-ai-ack', ok: false }, '*')
+      return
+    }
+    void startAiReview(text, null).then((outcome) => {
+      source.postMessage({
+        type: 'dsh-code-review-ai-ack',
+        ok: outcome !== 'failed',
+        drafted: outcome === 'drafted',
+      }, '*')
+    })
+    return
+  }
   const comments = sanitizeComments(data.comments)
   const kind = data.kind === 'lgtm' ? 'lgtm' : 'comment'
   // 纯 LGTM 允许 0 条评论(报告只有批准声明一行);纯评论仍要求至少一条。
   if (comments.length === 0 && kind !== 'lgtm') return
   const report = buildCommentReport(comments, kind, detectLang())
-  const source = event.source as Window
-  if (composerWriter !== null) {
-    composerWriter(report)
+  if (composerApi !== null) {
+    composerApi.setDraft(report)
     source.postMessage({ type: 'dsh-code-review-ack', ok: true }, '*')
   } else {
     source.postMessage({ type: 'dsh-code-review-ack', ok: false }, '*')
@@ -293,8 +462,9 @@ function handleReviewMessage(event: MessageEvent): void {
 
 /**
  * 给宿主元素(代码块 banner / 终端卡片 header / bash 工具行本体)加按钮:
- * ①「在新标签页打开」;② 代码块场景再加「展开/收起」开关(默认折叠
- * 原始 diff 文本,聊天流保持紧凑)。已存在的按钮跳过。
+ * ①「在新标签页打开」;②「AI 审查」(一键创建干净上下文 sub agent
+ * 独立审查,指令自动发送到当前会话);③ 代码块场景再加「展开/收起」
+ * 开关(默认折叠原始 diff 文本,聊天流保持紧凑)。已存在的按钮跳过。
  * @param host 按钮挂载点(React 不追踪我们的节点,重渲染一般不动它)。
  * @param getText 点击时获取 diff 原始文本(现读,避免过期引用)。
  * @param fold 代码块折叠开关(非代码块场景传 null)。
@@ -331,6 +501,22 @@ function ensureButtons(
     })
     row.appendChild(btn)
   }
+  if (row.querySelector('[data-dsh-cr-ai]') === null) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'dsh-cr-aibtn'
+    btn.dataset.dshCrAi = ''
+    btn.textContent = texts.aiReview
+    btn.title = texts.aiReviewTitle
+    btn.addEventListener('click', (event) => {
+      event.stopPropagation()
+      event.preventDefault()
+      const text = getText()
+      if (text === null || !isDiffText(text)) return
+      void startAiReview(text, btn)
+    })
+    row.appendChild(btn)
+  }
   if (fold !== null && row.querySelector('[data-dsh-cr-fold]') === null) {
     const btn = document.createElement('button')
     btn.type = 'button'
@@ -349,13 +535,13 @@ function ensureButtons(
 
 /** 移除宿主上的所有按钮(内容不再形似 diff / 解析失败时)。 */
 function removeButtons(host: HTMLElement): void {
-  for (const btn of host.querySelectorAll('[data-dsh-cr-btn], [data-dsh-cr-fold]')) {
+  for (const btn of host.querySelectorAll('[data-dsh-cr-btn], [data-dsh-cr-fold], [data-dsh-cr-ai]')) {
     btn.remove()
   }
   // 顺带移除空的按钮行容器,避免残留 padding 白边;
   // 容器里还挂着路径 chip(见下)时不摘,避免误删。
   const row = host.querySelector('[data-dsh-cr-row]')
-  if (row instanceof HTMLElement && row.querySelector('[data-dsh-cr-btn], [data-dsh-cr-fold], [data-dsh-cr-pathchip]') === null) {
+  if (row instanceof HTMLElement && row.querySelector('[data-dsh-cr-btn], [data-dsh-cr-fold], [data-dsh-cr-ai], [data-dsh-cr-pathchip]') === null) {
     row.remove()
   }
 }
@@ -1112,15 +1298,17 @@ interface HeaderActionsProps {
   sessionId: string
   useSession<T>(selector: (snapshot: { chat?: ChatLike }) => T): T
   useChat?: <T>(selector: (snapshot: ChatLike) => T) => T
-  inputActions?: { setDraft(text: string): void }
+  inputActions?: { setDraft(text: string): void; submit?(): void }
 }
 
 /**
  * 数据层监听(session 作用域,随会话切换自动重订阅):
  * 1. 订阅当前会话 chat 快照,把输出形似 git diff 的 bash 工具结果同步
  *    进文本表,扫描器据此给折叠的工具行加按钮;
- * 2. 注册当前会话的 composer 写入器 —— 审查页回传的评论经
- *    inputActions.setDraft(官方单一写入口)写入对话框。自身渲染 null。
+ * 2. 注册当前会话的 composer API —— 审查页回传的评论(AI 审查指令)
+ *    经 inputActions.setDraft(官方单一写入口)写入对话框,AI 审查
+ *    再加一步 submit 自动发送(官方 0.1.x 可能没有 submit,探测后
+ *    挂载,缺失时只填草稿、用户手动回车)。自身渲染 null。
  */
 function DiffToolButtonWatcher({ useSession, useChat, sessionId, inputActions }: HeaderActionsProps) {
   // chat 快照读取:新前端走会话标准 hook useChat;旧前端退回
@@ -1133,11 +1321,21 @@ function DiffToolButtonWatcher({ useSession, useChat, sessionId, inputActions }:
     if (chat !== undefined) syncDiffToolTexts(String(sessionId), chat)
   }, [chat, sessionId])
   useEffect(() => {
-    // 只清理自己注册的写入器(多组件实例并存时互不误删)。
-    const writer = (text: string): void => inputActions?.setDraft(text)
-    composerWriter = writer
+    // 只清理自己注册的 API 对象(多组件实例并存时互不误删)。
+    const api: ComposerApi = {
+      setDraft: (text: string): void => {
+        inputActions?.setDraft(text)
+      },
+    }
+    // submit 是官方 0.2.x 才加入的 action;旧版缺失时降级为仅填草稿。
+    if (typeof inputActions?.submit === 'function') {
+      api.submit = (): void => {
+        inputActions.submit?.()
+      }
+    }
+    composerApi = api
     return () => {
-      if (composerWriter === writer) composerWriter = null
+      if (composerApi === api) composerApi = null
     }
   }, [inputActions])
   return null
