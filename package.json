@@ -1,6 +1,6 @@
 {
   "name": "@yangzhe1991/dsh-code-review",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "DSH Web 插件:git diff 一键打开独立双列 Code Review 页(语法高亮、行内评论、中英双语),并支持一键创建干净上下文的 sub agent 独立审查代码、与主 agent 讨论到达成一致;本地 .diff/.patch 路径自动变查看按钮 | DSH web plugin: one-click standalone two-column code review page for git diff (syntax highlighting, inline comments, bilingual UI), plus one-click clean-context subagent review that discusses with the main agent until consensus; local .diff/.patch paths become view buttons",
   "publishConfig": {
     "access": "public"

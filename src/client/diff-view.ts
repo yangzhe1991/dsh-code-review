@@ -322,7 +322,7 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     expandTitle: '展开原始 diff 文本',
     collapseTitle: '收起原始 diff 文本',
     aiReview: '🤖 AI 审查',
-    aiReviewTitle: '一键创建干净上下文的 sub agent 独立审查这段变更,并与它讨论到达成一致(指令会自动发送到当前会话)',
+    aiReviewTitle: '一键创建干净上下文的 sub agent 独立审查这段变更,讨论一致后直接改完,再交你 review(指令会自动发送到当前会话)',
     aiSent: '已发起 ✓',
     aiDrafted: '已填入草稿',
     aiFailed: '发起失败',
@@ -358,7 +358,7 @@ export const CR_TEXTS: Record<Lang, CrTexts> = {
     expandTitle: 'Show raw diff text',
     collapseTitle: 'Hide raw diff text',
     aiReview: '🤖 AI Review',
-    aiReviewTitle: 'One-click spawn a clean-context subagent to independently review this change and discuss until consensus (the instruction is sent to the current session automatically)',
+    aiReviewTitle: 'One-click spawn a clean-context subagent to independently review this change; agreed must-fix items are fixed right away, then handed to you for review (the instruction is sent to the current session automatically)',
     aiSent: 'Sent ✓',
     aiDrafted: 'Draft filled',
     aiFailed: 'Failed',
@@ -451,7 +451,9 @@ export type ReviewDiffRef =
  * - 要求主 agent 拿到结果后用 send_message 与 sub agent 往返讨论,
  *   直到每条结论达成一致 —— 这是本功能的核心(沟通对话,达成一致),
  *   不允许主 agent 只转述一遍结果了事;
- * - 最终汇总留给用户决策(确认修改后再动手),审查不自动触发改码。
+ * - 执行闭环(0.3.1 起语义):双方一致确认必须修改的条目,主 agent
+ *   无需等用户确认、直接修改并让 sub agent 复查修改本身,全部改好才
+ *   汇报 —— 用户是修改结果的最终 reviewer,不是修改前的审批人。
  */
 export function buildReviewPrompt(ref: ReviewDiffRef, lang: Lang = 'zh'): string {
   if (lang === 'zh') {
@@ -466,7 +468,7 @@ ${body}
 1. 创建 sub agent:优先用 spawn_teammate 且 context 传 "fresh";没有该工具就用 subagent 工具;禁止使用 subagent_fork / fork(会继承当前对话上下文,不干净)。如果两者都不可用,明确告诉我你缺少委派能力,再自行以干净视角按下面的标准审查。
 2. 给 sub agent 的任务(完整转达):你是独立代码审查员,审查这份 git diff —— 重点检查正确性、边界条件、并发与安全、错误处理、与代码库既有模式/风格的一致性;可以读取工作区相关源码、必要时运行构建或测试验证怀疑点;输出问题清单,每条包含「文件:行号、严重级别(P0/P1/P2)、问题描述与理由」,确认没有问题就明确输出 LGTM。
 3. 拿到审查结果后,对有分歧或需要澄清的条目,用 send_message 与 sub agent 往返讨论(它误解的让它重新核实,确实存在的问题你要承认),直到双方对每一条结论都达成一致。
-4. 最后给我汇总:双方确认的问题清单(按 P0/P1/P2 排序)、讨论后排除的怀疑点、最终结论(LGTM 或需修改)。确认需要修改的,等我确认后再动手。`
+4. 凡是讨论后你确认确实需要修改的条目(即双方一致认为必须改的),无需等我确认,直接全部修改;改完让 sub agent 对修改本身快速复查一轮(修复正确、没有引入新问题),能跑的构建/测试跑一遍。全部改好后给我汇总:修改清单(涉及文件与要点,附修改后的 diff)、双方确认没问题/讨论后排除的条目、最终结论。我来 review 你的修改结果;改得不对的地方我会直接指出。`
   }
   const body = ref.kind === 'file'
     ? `The git diff of the change is saved at: ${ref.path} (absolute path, readable directly).`
@@ -479,7 +481,7 @@ Steps:
 1. Spawn the subagent: prefer spawn_teammate with context "fresh"; if that tool is unavailable use the subagent tool; never subagent_fork / fork (they inherit this conversation's context). If neither is available, tell me you lack delegation capability, then review it yourself with fresh eyes against the criteria below.
 2. The subagent's task (relay in full): you are an independent code reviewer examining this git diff — focus on correctness, edge cases, concurrency and safety, error handling, and consistency with the codebase's existing patterns and style; you may read related sources in the workspace and run builds or tests to verify suspicions; output a findings list where each item has "file:line, severity (P0/P1/P2), description and reasoning", or an explicit LGTM if nothing is wrong.
 3. After receiving the findings, use send_message to go back and forth with the subagent on every disputed or unclear item (have it re-verify what it misread; acknowledge what is genuinely wrong) until you both agree on every single conclusion.
-4. Finally summarize for me: the jointly confirmed findings (ordered P0/P1/P2), suspicions ruled out during the discussion, and the final verdict (LGTM or needs changes). Wait for my confirmation before fixing anything.`
+4. For every finding you confirm genuinely needs fixing after the discussion (i.e. both sides agreed it must change), fix it right away — do not wait for my confirmation. After fixing, have the subagent quickly re-review the changes themselves (fixes correct, nothing new broken) and run whatever builds/tests are available. Once everything agreed as must-fix is fixed, report to me: the fix list (files and essentials, with the post-fix diff), items both sides confirmed fine or ruled out during the discussion, and the final verdict. I will review your fixes and point out anything still wrong.`
 }
 
 /**

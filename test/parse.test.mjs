@@ -373,6 +373,10 @@ check('isDiffText:普通文本不算', isDiffText('const a = 1\nconst b = 2\n'),
   checkTrue('prompt:zh 要求 send_message 讨论', zh.includes('send_message'))
   checkTrue('prompt:zh 要求达成一致', zh.includes('达成一致'))
   checkTrue('prompt:zh 要求 P0/P1/P2', zh.includes('P0/P1/P2'))
+  // 0.3.1 语义:讨论一致后修改直达(不停等用户确认),改完复查才汇报。
+  checkTrue('prompt:zh 修改直达不停等确认', zh.includes('无需等我确认,直接全部修改') && !zh.includes('等我确认后再动手'))
+  checkTrue('prompt:zh 修改后 sub agent 复查', zh.includes('复查'))
+  checkTrue('prompt:zh 用户只 review 最终修改', zh.includes('我来 review 你的修改结果'))
   checkTrue('prompt:zh 不内联 diff 正文', !zh.includes('```diff'))
   // 内联形态(zh):diff 原文裹进 ```diff 围栏。
   const zhInline = buildReviewPrompt({ kind: 'inline', text: '+hello' }, 'zh')
@@ -383,6 +387,8 @@ check('isDiffText:普通文本不算', isDiffText('const a = 1\nconst b = 2\n'),
   checkTrue('prompt:en spawn_teammate fresh', en.includes('spawn_teammate') && en.includes('"fresh"'))
   checkTrue('prompt:en 禁止 fork', en.includes('subagent_fork / fork'))
   checkTrue('prompt:en send_message 讨论', en.includes('send_message'))
+  checkTrue('prompt:en 修改直达不停等确认', en.includes('do not wait for my confirmation'))
+  checkTrue('prompt:en 修改后复查', en.includes('re-review the changes'))
   // 双语文案键齐全(浏览器按钮/独立页脚本都要用)。
   for (const lang of ['zh', 'en']) {
     const t = CR_TEXTS[lang]
