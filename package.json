@@ -1,6 +1,6 @@
 {
   "name": "@yangzhe1991/dsh-code-review",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DSH Web 插件:git diff 一键打开独立双列 Code Review 页(语法高亮、行内评论、中英双语),并支持一键创建干净上下文的 sub agent 独立审查代码、与主 agent 讨论到达成一致;本地 .diff/.patch 路径自动变查看按钮 | DSH web plugin: one-click standalone two-column code review page for git diff (syntax highlighting, inline comments, bilingual UI), plus one-click clean-context subagent review that discusses with the main agent until consensus; local .diff/.patch paths become view buttons",
   "publishConfig": {
     "access": "public"
@@ -56,15 +56,15 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-client-ui-conversation": "^0.1.3-alpha.2 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-layout": "^0.1.3-alpha.2 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.3-alpha.2 || ^0.2.0-rc.1",
-    "@deepseek-ai/dsh-client-ui-slots": "^0.1.3-alpha.2 || ^0.2.0-rc.1",
-    "react": "^18.2.0"
+    "@deepseek-ai/dsh-client-ui-conversation": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-layout": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.3.0-rc.3",
+    "react": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
-    "@types/react": "^18.3.0",
+    "@types/react": "~19.3.4",
     "esbuild": "^0.25.0",
     "typescript": "^5.6.0"
   },

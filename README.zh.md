@@ -17,10 +17,11 @@
 
 ## 兼容性
 
+- **dsh 0.3.0-rc.3 —— 自 0.3.2 起最低要求** —— 自 **0.3.2** 起在 **dsh 0.3.0-rc.3** 上验证通过。dsh 0.3.0 的 Web 客户端切到 React 19;插件清单与 TypeScript 构建现在以 React 19.3 为目标,`@deepseek-ai/dsh-*` peer 范围只接受 0.3.0-rc.3 或更新版本。dsh 0.1.x–0.2.x 请留在 **0.3.1**。下方条目是旧版本的兼容记录。
 - **dsh ≥ 0.1.2-alpha.4** — 自 **0.1.5** 起完整支持。Web UI 重构(聊天快照从 `useSession((s) => s.chat)` 迁移到会话标准的 `useChat` hook;markdown 代码块 DOM 包了一层 `bannerWrap` 层)在两条检测路径上均已适配:markdown diff 块与折叠的 bash 工具行。自 **0.2.1** 起在 **dsh 0.1.3-alpha.2** 上验证通过,自 **0.2.2** 起在 **dsh 0.2.0-rc.1** 上验证通过,自 **0.3.0** 起在 **dsh 0.2.1-rc.2** 上验证通过(含 AI 审查暂存路由与 composer 自动发送)。
 - **AI 审查对工具的要求** —— 指令要求主 agent 用 `spawn_teammate(context: "fresh")`(Agent Teams profile)或 `subagent` 工具加 `send_message`(普通委派装配)。宿主上没有任何委派工具时,agent 会被要求明确说明并自行以干净视角审查。自动发送依赖 composer 的 `submit` action(dsh 0.2.x);旧版宿主上指令只填入草稿,由你自己按回车发送。
 - **0.2.2 为什么存在** —— dsh 0.2.0-rc.1 会把每个声明的 `@deepseek-ai/dsh-*` peer 范围与**运行时版本**比对,不匹配就跳过整个插件(`^0.1.3-alpha.2` 不含 `0.2.0-rc.1`)。本版**没有代码改动**,只是把这些范围放宽为 `^0.1.3-alpha.2 || ^0.2.0-rc.1`。在 0.2.0-rc.1 上,已装好的 **0.2.1** 也可以不升级直接放行:授予精确版本豁免即可(`dsh plugin --profile <profile> allow-version @yangzhe1991/dsh-code-review@0.2.1 --dsh-version 0.2.0-rc.1 --accept-risk`)。
-- **dsh 0.1.0-rc.x** — 仍通过旧版快照路径支持。
+- **dsh 0.1.0-rc.x** — 早期版本通过旧版快照路径支持。
 - **0.3.0 顺带修复** —— 独立审查页「复制原始 diff」的成功反馈引用了脚本作用域变量,静默抛 `ReferenceError`(复制本身仍成功);现改为全局定义在前再使用。
 
 ## 功能

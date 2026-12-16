@@ -17,10 +17,11 @@ When the conversation mentions a **local `.diff` / `.patch` file path**, the pat
 
 ## Compatibility
 
+- **dsh 0.3.0-rc.3 — required since 0.3.2** — Verified against **dsh 0.3.0-rc.3** since **0.3.2**. dsh 0.3.0 runs its Web client on React 19; the plugin manifest and TypeScript build now target React 19.3 and the `@deepseek-ai/dsh-*` peer ranges accept only 0.3.0-rc.3 or newer. On dsh 0.1.x–0.2.x stay on **0.3.1**. The compatibility notes below describe earlier releases.
 - **dsh ≥ 0.1.2-alpha.4** — fully supported since **0.1.5**. The web UI restructure (chat snapshot moved from `useSession((s) => s.chat)` to the session-standard `useChat` hook; markdown code-block DOM wrapped in a `bannerWrap` layer) is handled on both detection paths: markdown diff blocks and collapsed bash tool rows. Verified against **dsh 0.1.3-alpha.2** since **0.2.1**, and against **dsh 0.2.0-rc.1** since **0.2.2**, and against **dsh 0.2.1-rc.2** since **0.3.0** (AI review staging route + composer auto-submit verified there).
 - **AI review tool requirements** — the instruction asks the main agent for `spawn_teammate(context: "fresh")` (Agent Teams profiles) or the `subagent` tool plus `send_message` (plain delegation setups). On hosts without any delegation tool the agent is told to say so and review with fresh eyes itself. Auto-submit uses the composer `submit` action (dsh 0.2.x); on older hosts the instruction is filled into the draft and you press Enter yourself.
 - **Why 0.2.2 exists** — dsh 0.2.0-rc.1 checks every declared `@deepseek-ai/dsh-*` peer range against the *runtime version* and skips any plugin whose ranges do not match (`^0.1.3-alpha.2` excludes `0.2.0-rc.1`). No plugin code changed: **0.2.2** only widens those ranges to `^0.1.3-alpha.2 || ^0.2.0-rc.1`. On 0.2.0-rc.1 an already-installed **0.2.1** can also be admitted without upgrading, by granting the exact-version exemption (`dsh plugin --profile <profile> allow-version @yangzhe1991/dsh-code-review@0.2.1 --dsh-version 0.2.0-rc.1 --accept-risk`).
-- **dsh 0.1.0-rc.x** — still supported via the legacy snapshot path.
+- **dsh 0.1.0-rc.x** — supported by earlier releases via the legacy snapshot path.
 - **Fixed in 0.3.0** — on the standalone review page, the "copy raw diff" button's success feedback referenced a script-scoped variable and threw a silent `ReferenceError` (the copy itself still worked); the texts are now defined globally before use.
 
 ## Features
